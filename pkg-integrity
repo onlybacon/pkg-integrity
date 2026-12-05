@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# pkg-integrity — weekly system integrity check for Arch Linux. Emails only when flagged.
+# License: GPL-3.0-or-later. https://github.com/onlybacon/pkg-integrity
+#
+#  1. Package files: SHA-256 checksums plus size/permissions/owner/mtime
+#     (everything `pacman -Qkk` checks), via paccheck.
+#  2. Unowned files: files in /usr /etc /opt /boot /srv that no package owns
+#     and that weren't there when the baseline was recorded (e.g. a binary
+#     dropped into /usr/bin, or anything new in /usr/local).
+#  3. Permissions: any NEW set-UID/set-GID program, world-writable file, or
+#     world-writable folder without the sticky bit, compared with a baseline.
+#
+# Usage (as root):
+#   pkg-integrity                  run all checks, save a report, email if flagged
+#   pkg-integrity --no-mail        same, but print results instead of emailing
+#   pkg-integrity --accept-unowned accept today's unowned files as the new baseline
+#   pkg-integrity --accept-perms   accept today's SUID / world-writable list as the baseline
+#                                  (run either after reviewing a report you trust)
+#
+# Alerts go to the address in /etc/pkg-integrity/mailto (one line), or, if that
+# file doesn't exist, to maldet's email_addr in /usr/local/maldetect/conf.maldet.
+# Config files under /etc that you've edited are skipped by check 1
+# (paccheck ignores pacman "backup" files by default).
+# Known-harmless hits can be silenced with regex lines in IGNORE_FILE.
+# Folders to check and other settings: /etc/pkg-integrity/pkg-integrity.conf
+
+[ -z "${BASH_VERSION:-}" ] && exec bash "$0" "$@"
+set -uo pipefail
+
+REPORT_DIR="/var/log/pkg-integrity"
+STATE_DIR="/var/lib/pkg-integrity"
+BASELINE="$STATE_DIR/unowned.baseline"
+PERMS_BASELINE="$STATE_DIR/perms.baseline"
+IGNORE_FILE="/etc/pkg-integrity/ignore"
+MAILTO_FILE="/etc/pkg-integrity/mailto"
+MALDET_CONF="/usr/local/maldetect/conf.maldet"
+KEEP_REPORTS=12            # weeks of reports to keep
+
+UNOWNED_DIRS=(/usr /etc /opt /boot /srv)
+# Folders whose contents churn on their own (maldet updates its signatures,
+# logs and session files daily); new files there would be noise every week.
+UNOWNED_PRUNE=(/usr/local/maldetect)
+
+# Filesystems checked for risky permissions (each scanned without crossing into
+# another). Add extra drives in the conf file; missing ones (unplugged) are skipped.
+PERM_ROOTS=(/ /home /boot)
+# SUID programs are also looked for here (a SUID file in a temp folder is a red
+# flag); world-writable files are normal in these, so that isn't checked.
+TEMP_ROOTS=(/tmp /var/tmp /dev/shm)
+
+# Local settings (bash syntax) override the defaults above.
+CONF_FILE="${PKG_INTEGRITY_CONF:-/etc/pkg-integrity/pkg-integrity.conf}"
+# shellcheck source=/dev/null
+[[ -r $CONF_FILE ]] && . "$CONF_FILE"
+
+log() { echo "pkg-integrity: $*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+SEND_MAIL=1
+ACCEPT=0
+ACCEPT_PERMS=0
+case "${1:-}" in
+    "")                ;;
+    --no-mail)         SEND_MAIL=0 ;;
+    --accept-unowned)  ACCEPT=1 ;;
+    --accept-perms)    ACCEPT_PERMS=1 ;;
+    -h|--help)         sed -n '2,/^$/p' "$0"; exit 0 ;;
+    *)                 die "unknown option: $1 (try --help)" ;;
+esac
+
+[[ $EUID -eq 0 ]] || die "run as root"
+command -v paccheck >/dev/null || die "paccheck not found — install it with: pacman -S pacutils"
+
+mkdir -p "$REPORT_DIR" "$STATE_DIR"
+stamp="$(date +%F)"
+raw="$(mktemp)"; flagged="$(mktemp)"; unowned_now="$(mktemp)"; perms_now="$(mktemp)"
+trap 'rm -f "$raw" "$flagged" "$unowned_now" "$perms_now"' EXIT
+
+# Files (and symlinks) under UNOWNED_DIRS that no installed package lists.
+list_unowned() {
+    local -a prune=()
+    local p
+    for p in "${UNOWNED_PRUNE[@]}"; do prune+=( -path "$p" -prune -o ); done
+    LC_ALL=C comm -13 \
+        <(pacman -Qlq | grep -v '/$' | LC_ALL=C sort -u) \
+        <(find "${UNOWNED_DIRS[@]}" "${prune[@]}" \( -type f -o -type l \) -print 2>/dev/null | LC_ALL=C sort -u)
+}
+
+# One line per risky permission:  "<kind> <mode> <owner:group> <path>"
+list_perms() {
+    local r
+    {
+        for r in "${PERM_ROOTS[@]}"; do
+            [[ -d $r ]] || continue
+            find "$r" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run \
+                              -o -path /tmp -o -path /var/tmp \) -prune -o \
+                \( -type f \( -perm -4000 -o -perm -2000 \) -printf 'suid/sgid %m %u:%g %p\n' \) -o \
+                \( -type f -perm -0002 -printf 'world-writable file %m %u:%g %p\n' \) -o \
+                \( -type d -perm -0002 ! -perm -1000 -printf 'world-writable folder %m %u:%g %p\n' \) \
+                2>/dev/null
+        done
+        for r in "${TEMP_ROOTS[@]}"; do
+            [[ -d $r ]] || continue
+            find "$r" -xdev -type f \( -perm -4000 -o -perm -2000 \) -printf 'suid/sgid %m %u:%g %p\n' 2>/dev/null
+        done
+    } | LC_ALL=C sort -u
+}
+
+mail_address() {
+    if [[ -s $MAILTO_FILE ]]; then
+        head -1 "$MAILTO_FILE" | tr -d '[:space:]'
+    elif [[ -r $MALDET_CONF ]]; then
+        sed -n 's/^email_addr="\([^",]*\).*/\1/p' "$MALDET_CONF" | head -1
+    fi
+}
+
+# --- accept modes: record a new baseline and stop ------------------------------
+if (( ACCEPT )); then
+    list_unowned > "$unowned_now"
+    cp "$unowned_now" "$BASELINE"
+    log "unowned-files baseline updated: $(grep -c . "$BASELINE" || true) files accepted as known-good"
+    exit 0
+fi
+if (( ACCEPT_PERMS )); then
+    list_perms > "$perms_now"
+    cp "$perms_now" "$PERMS_BASELINE"
+    log "permissions baseline updated: $(grep -c . "$PERMS_BASELINE" || true) entries accepted as known-good"
+    exit 0
+fi
+
+start=$(date +%s)
+
+# --- check 1: package files -----------------------------------------------------
+log "checking all installed packages (sha256 + file properties)..."
+paccheck --sha256sum --file-properties --quiet > "$raw" 2>&1
+
+# --- check 2: new unowned files ---------------------------------------------------
+log "looking for new files that no package owns..."
+list_unowned > "$unowned_now"
+if [[ ! -s $BASELINE ]]; then
+    cp "$unowned_now" "$BASELINE"
+    log "first run: recorded $(grep -c . "$BASELINE" || true) existing unowned files as the baseline"
+else
+    LC_ALL=C comm -13 "$BASELINE" "$unowned_now" | sed 's/^/new unowned file: /' >> "$raw"
+fi
+
+# --- check 3: new SUID programs / world-writable files ----------------------------
+log "checking for new SUID programs and world-writable files..."
+list_perms > "$perms_now"
+if [[ ! -s $PERMS_BASELINE ]]; then
+    cp "$perms_now" "$PERMS_BASELINE"
+    log "first run: recorded $(grep -c . "$PERMS_BASELINE" || true) existing SUID/world-writable entries as the baseline"
+else
+    LC_ALL=C comm -13 "$PERMS_BASELINE" "$perms_now" | sed 's/^/new /' >> "$raw"
+fi
+
+elapsed=$(( $(date +%s) - start ))
+
+# --- filter, report, notify -----------------------------------------------------
+if [[ -s $IGNORE_FILE ]] && grep -qvE '^[[:space:]]*(#|$)' "$IGNORE_FILE"; then
+    grep -v -E -f <(grep -v -E '^[[:space:]]*(#|$)' "$IGNORE_FILE") "$raw" > "$flagged" || true
+else
+    cp "$raw" "$flagged"
+fi
+
+count=$(grep -c . "$flagged" || true)
+report="$REPORT_DIR/$stamp.txt"
+{
+    echo "Package integrity check — $(hostname) — $(date)"
+    echo "Took ${elapsed}s. Flagged: $count (ignored: $(( $(grep -c . "$raw" || true) - count )))"
+    echo
+    cat "$flagged"
+    if grep -q '^new unowned file:' "$flagged"; then
+        echo
+        echo "New unowned files: if you put them there yourself (or they're harmless),"
+        echo "run  sudo pkg-integrity --accept-unowned  to stop them being reported."
+    fi
+    if grep -qE '^new (suid/sgid|world-writable)' "$flagged"; then
+        echo
+        echo "New SUID / world-writable entries: if they came from a package you just"
+        echo "installed or a change you made, run  sudo pkg-integrity --accept-perms"
+        echo "A new SUID file outside /usr, or in a temp folder, needs a close look."
+    fi
+} > "$report"
+
+ls -1t "$REPORT_DIR"/*.txt 2>/dev/null | tail -n +$((KEEP_REPORTS+1)) | xargs -r rm -f
+
+if (( count == 0 )); then
+    log "clean — no altered package files, no new unowned files, no new risky permissions (${elapsed}s)"
+    exit 0
+fi
+
+log "$count flagged item(s); report saved to $report"
+to="$(mail_address)"
+if (( SEND_MAIL == 0 )); then
+    cat "$flagged"
+elif [[ -z $to ]]; then
+    log "WARNING: no address in $MAILTO_FILE or maldet's email_addr; report is at $report"
+elif command -v mail >/dev/null; then
+    mail -s "[$(hostname)] pkg-integrity: $count item(s) flagged" "$to" < "$report" \
+        && log "emailed report to $to" \
+        || log "WARNING: mail command failed; report is at $report"
+else
+    log "WARNING: no 'mail' command found; report is at $report"
+fi
+exit 1

@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly package integrity check (Wednesday 4:00 AM)
+
+[Timer]
+OnCalendar=Wed *-*-* 04:00:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

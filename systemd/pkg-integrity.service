@@ -1,0 +1,8 @@
+[Unit]
+Description=Verify installed package files (sha256 + properties) with paccheck
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pkg-integrity
+Nice=19
+IOSchedulingClass=idle

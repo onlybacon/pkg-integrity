@@ -1,0 +1,5 @@
+# /etc/pkg-integrity/ignore — one extended regex per line; matching report
+# lines are not flagged. Keep them narrow.
+# Examples:
+#^new unowned file: /etc/ssl/certs/
+#^new unowned file: /usr/local/bin/my-own-script$
